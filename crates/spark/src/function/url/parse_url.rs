@@ -27,8 +27,9 @@ use crate::EvalMode;
     doc_section(label = "URL Functions"),
     description = "Extracts a part from a URL string, such as the host, path, query, or authority. \
         Ports above 65535 are accepted to match Apache Spark (`java.net.URI`) behavior, differing from \
-        the standard 16-bit port restriction. If the port is not a valid signed 32-bit integer, \
-        `HOST` and `USERINFO` return NULL while other valid components are preserved.",
+        the standard 16-bit port restriction. If the port is not a non-negative signed 32-bit integer, \
+        `HOST` and `USERINFO` return NULL while other valid components are preserved. For bracketed \
+        IPv6 hosts, non-numeric and signed ports are rejected as invalid URLs.",
     syntax_example = "parse_url(url, partToExtract[, key])",
     sql_example = r#"```sql
 > SELECT parse_url('http://spark.apache.org:99999/path?query=1', 'HOST');
@@ -92,9 +93,11 @@ impl ParseUrl {
     ///
     /// Ports above 65535 are accepted to match Apache Spark (`java.net.URI`) behavior,
     /// intentionally differing from the Rust `url` crate's 16-bit port restriction.
-    /// For ports that are not valid signed 32-bit integers (e.g. non-numeric ports or
-    /// ports > `i32::MAX`), `HOST` and `USERINFO` return `None` (NULL) while other
-    /// components (such as `AUTHORITY`, `PATH`, `QUERY`, `REF`, `PROTOCOL`) are preserved.
+    /// For ports that are not non-negative signed 32-bit integers (e.g. non-numeric ports,
+    /// signed ports, or ports above `i32::MAX`), `HOST` and `USERINFO` return `None` (NULL)
+    /// while other components (such as `AUTHORITY`, `PATH`, `QUERY`, `REF`, `PROTOCOL`,
+    /// `FILE`) are preserved. For bracketed IPv6 hosts, non-numeric and signed ports
+    /// (e.g. `:abc`, `:-80`, `:+80`) are rejected as invalid URLs, matching `java.net.URI`.
     ///
     /// # Returns
     ///
@@ -257,19 +260,21 @@ impl ParseUrl {
             return None;
         }
 
-        // For bracketed IPv6, non-numeric port is invalid in java.net.URI
+        // For bracketed IPv6, non-numeric and signed ports (e.g. :abc, :-80, :+80) are
+        // invalid in java.net.URI and rejected as malformed URLs.
         if host_port.starts_with('[') && !port_str.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
 
-        // Spark (via java.net.URI) extracts the host and userinfo if the port can be parsed
-        // as a 32-bit signed integer (e.g. 65536, 99999, 1000000). For non-numeric ports or
-        // ports > i32::MAX, Spark treats host and userinfo as null, while still extracting
-        // authority, path, query, and ref.
+        // Spark (via java.net.URI) extracts the host and userinfo if the port is a
+        // non-negative signed 32-bit integer (0..=i32::MAX, e.g. 65536, 99999, 1000000).
+        // Otherwise (non-numeric ports, signed ports such as -80 or +80, or ports above
+        // i32::MAX), Spark treats host and userinfo as null while still extracting
+        // authority, path, query, ref, protocol, and file.
         let is_spark_host = port_str.chars().all(|c| c.is_ascii_digit())
             && port_str.parse::<i32>().is_ok();
 
-        // Construct a normalized URL with port omitted: scheme://[userinfo@]host[:path_and_beyond]
+        // Construct a normalized URL with port omitted: scheme://[userinfo@]host[path_and_beyond]
         let normalized =
             format!("{scheme}://{userinfo_prefix}{host_str}{path_and_beyond}");
         let temp_url = Url::parse(&normalized).ok()?;
@@ -930,11 +935,43 @@ mod tests {
             Some("user:pass@spark.apache.org:99999".to_string())
         );
 
-        // Userinfo with invalid ports: Spark (java.net.URI) returns null for HOST and USERINFO
+        // Boundary: i32::MAX (2147483647) is the largest port accepted by java.net.URI
+        let u_i32_max = "http://user:pass@spark.apache.org:2147483647/path?query=1";
+        assert_eq!(
+            ParseUrl::parse(u_i32_max, "HOST", None)?,
+            Some("spark.apache.org".to_string())
+        );
+        assert_eq!(
+            ParseUrl::parse(u_i32_max, "USERINFO", None)?,
+            Some("user:pass".to_string())
+        );
+        assert_eq!(
+            ParseUrl::parse(u_i32_max, "AUTHORITY", None)?,
+            Some("user:pass@spark.apache.org:2147483647".to_string())
+        );
+        assert_eq!(
+            ParseUrl::parse(u_i32_max, "PATH", None)?,
+            Some("/path".to_string())
+        );
+
+        // Userinfo with invalid ports (non-numeric, signed, or > i32::MAX):
+        // Spark (java.net.URI) returns null for HOST and USERINFO
         for (url, authority) in [
             (
                 "http://user:pass@spark.apache.org:abc/path?query=1",
                 "user:pass@spark.apache.org:abc",
+            ),
+            (
+                "http://user:pass@spark.apache.org:-80/path?query=1",
+                "user:pass@spark.apache.org:-80",
+            ),
+            (
+                "http://user:pass@spark.apache.org:+80/path?query=1",
+                "user:pass@spark.apache.org:+80",
+            ),
+            (
+                "http://user:pass@spark.apache.org:2147483648/path?query=1",
+                "user:pass@spark.apache.org:2147483648",
             ),
             (
                 "http://user:pass@spark.apache.org:9999999999/path?query=1",

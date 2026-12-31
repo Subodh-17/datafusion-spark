@@ -21,7 +21,7 @@ Part of the [datafusion-spark function reference](../README.md).
 
 ## `parse_url`
 
-Extracts a part from a URL string, such as the host, path, query, or authority. Ports above 65535 are accepted to match Apache Spark (`java.net.URI`) behavior, differing from the standard 16-bit port restriction. If the port is not a valid signed 32-bit integer, `HOST` and `USERINFO` return NULL while other valid components are preserved.
+Extracts a part from a URL string, such as the host, path, query, or authority. Ports above 65535 are accepted to match Apache Spark (`java.net.URI`) behavior, differing from the standard 16-bit port restriction. If the port is not a non-negative signed 32-bit integer, `HOST` and `USERINFO` return NULL while other valid components are preserved. For bracketed IPv6 hosts, non-numeric and signed ports are rejected as invalid URLs.
 
 ```sql
 parse_url(url, partToExtract[, key])

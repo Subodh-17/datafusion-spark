@@ -460,6 +460,31 @@ SELECT parse_url('http://user:pass@spark.apache.org:9999999999/path?query=1', 'U
 ----
 NULL
 
+# Port boundaries for HOST and USERINFO (0..=i32::MAX accepted; signed or > i32::MAX return NULL)
+query TT
+SELECT parse_url('http://user:pass@spark.apache.org:-80/path?query=1', 'HOST'),
+       parse_url('http://user:pass@spark.apache.org:-80/path?query=1', 'USERINFO');
+----
+NULL NULL
+
+query TT
+SELECT parse_url('http://user:pass@spark.apache.org:+80/path?query=1', 'HOST'),
+       parse_url('http://user:pass@spark.apache.org:+80/path?query=1', 'USERINFO');
+----
+NULL NULL
+
+query TT
+SELECT parse_url('http://user:pass@spark.apache.org:2147483647/path?query=1', 'HOST'),
+       parse_url('http://user:pass@spark.apache.org:2147483647/path?query=1', 'USERINFO');
+----
+spark.apache.org user:pass
+
+query TT
+SELECT parse_url('http://user:pass@spark.apache.org:2147483648/path?query=1', 'HOST'),
+       parse_url('http://user:pass@spark.apache.org:2147483648/path?query=1', 'USERINFO');
+----
+NULL NULL
+
 # Bracketed IPv6 with non-numeric port is invalid (returns NULL in legacy mode)
 query T
 SELECT parse_url('http://[::1]:abc/path', 'HOST');
