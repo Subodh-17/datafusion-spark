@@ -6,7 +6,7 @@ use crate::function::float_normalize::normalize_floats;
 use crate::function::functions_nested_utils::list_element_field;
 use crate::function::nullability::{SparkNullability, spark_nullability};
 use crate::function::type_coercion::{
-    ArrayNullMode, coerce_array_and_element, wider_type,
+    ArrayNullMode, coerce_array_and_element, force_nullable, wider_type,
 };
 use arrow::array::{
     Array, AsArray, BooleanArray, BooleanBufferBuilder, GenericListArray, OffsetSizeTrait,
@@ -97,15 +97,41 @@ impl ScalarUDFImpl for SparkArrayContains {
     }
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let [array, element] = take_function_args(self.name(), arg_types)?;
-        // Spark's `ArrayContains.inputTypes` calls `findWiderTypeWithoutStringPromotionForTwo`.
-        coerce_array_and_element(
+        // Spark's `ArrayContains.inputTypes` always calls the non-ANSI
+        // `findWiderTypeWithoutStringPromotionForTwo` (so INT and FLOAT compare as FLOAT
+        // even with ANSI mode on), while ANSI mode relaxes the struct field type check.
+        let mut coerced = coerce_array_and_element(
             self.name(),
             array,
             element,
-            wider_type,
+            |lhs, rhs| wider_type(lhs, rhs, false),
             self.ansi_mode,
             ArrayNullMode::RejectAnyNull,
-        )
+        )?;
+        // `coerce_array_and_element` marks the coerced element field nullable (matching
+        // `array_position` and `array_remove`). Preserve non-nullability here when neither
+        // the input elements nor Spark's cast rule can introduce NULLs, so
+        // `return_field_from_args` matches `#389` and Spark's `ArrayContains.nullable`.
+        if let Some(orig_elem) = list_element_field(array)
+            && !orig_elem.is_nullable()
+        {
+            coerced[0] = match coerced[0].clone() {
+                DataType::List(field)
+                    if !force_nullable(orig_elem.data_type(), field.data_type()) =>
+                {
+                    DataType::List(Arc::new(field.as_ref().clone().with_nullable(false)))
+                }
+                DataType::LargeList(field)
+                    if !force_nullable(orig_elem.data_type(), field.data_type()) =>
+                {
+                    DataType::LargeList(Arc::new(
+                        field.as_ref().clone().with_nullable(false),
+                    ))
+                }
+                other => other,
+            };
+        }
+        Ok(coerced)
     }
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         for arg in &mut args.args {
@@ -464,6 +490,120 @@ mod tests {
                 .unwrap(),
             vec![expected_dec_array, expected_dec_struct]
         );
+    }
+
+    #[test]
+    fn test_coerce_types_int_float_widens_to_float_in_ansi_mode() {
+        let mut config = ConfigOptions::default();
+        config.execution.enable_ansi_mode = true;
+        let ansi_udf = SparkArrayContains::new()
+            .with_updated_config(&config)
+            .unwrap();
+
+        // Spark's ArrayContains always uses non-ANSI findWiderTypeWithoutStringPromotionForTwo,
+        // so INT and FLOAT widen to FLOAT even when ANSI mode is enabled.
+        let int_list =
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+        let float_list =
+            DataType::List(Arc::new(Field::new("item", DataType::Float32, true)));
+        let expected_float_list = float_list.clone();
+
+        assert_eq!(
+            ansi_udf
+                .coerce_types(&[int_list, DataType::Float32])
+                .unwrap(),
+            vec![expected_float_list.clone(), DataType::Float32]
+        );
+        assert_eq!(
+            ansi_udf
+                .coerce_types(&[float_list, DataType::Int32])
+                .unwrap(),
+            vec![expected_float_list, DataType::Float32]
+        );
+    }
+
+    #[test]
+    fn test_coerce_types_preserves_element_nullability_for_return_field() {
+        let udf = SparkArrayContains::new();
+        let return_nullable = |array_dt: DataType,
+                               array_nullable: bool,
+                               elem_dt: DataType,
+                               elem_nullable: bool| {
+            let coerced = udf.coerce_types(&[array_dt, elem_dt]).unwrap();
+            let arg_fields = [
+                Arc::new(Field::new("a", coerced[0].clone(), array_nullable)),
+                Arc::new(Field::new("v", coerced[1].clone(), elem_nullable)),
+            ];
+            udf.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &arg_fields,
+                scalar_arguments: &[None, None],
+            })
+            .unwrap()
+            .is_nullable()
+        };
+
+        let non_null_int_list =
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, false)));
+        let nullable_int_list =
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+        let non_null_int_large_list =
+            DataType::LargeList(Arc::new(Field::new("item", DataType::Int32, false)));
+        let non_null_int_fsl = DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Int32, false)),
+            2,
+        );
+        let non_null_date_list =
+            DataType::List(Arc::new(Field::new("item", DataType::Date32, false)));
+        let ts_ntz = DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None);
+
+        // Non-nullable array, elements, and search element stay non-nullable (same type,
+        // widened, LargeList, FixedSizeList).
+        assert!(!return_nullable(
+            non_null_int_list.clone(),
+            false,
+            DataType::Int32,
+            false
+        ));
+        assert!(!return_nullable(
+            non_null_int_list.clone(),
+            false,
+            DataType::Int64,
+            false
+        ));
+        assert!(!return_nullable(
+            non_null_int_large_list,
+            false,
+            DataType::Int32,
+            false
+        ));
+        assert!(!return_nullable(
+            non_null_int_fsl,
+            false,
+            DataType::Int32,
+            false
+        ));
+
+        // Nullable array elements, nullable search element, nullable array column, or a
+        // cast that Spark marks forceNullable (DATE -> TIMESTAMP_NTZ) produce nullable output.
+        assert!(return_nullable(
+            nullable_int_list,
+            false,
+            DataType::Int32,
+            false
+        ));
+        assert!(return_nullable(
+            non_null_int_list.clone(),
+            false,
+            DataType::Int32,
+            true
+        ));
+        assert!(return_nullable(
+            non_null_int_list,
+            true,
+            DataType::Int32,
+            false
+        ));
+        assert!(return_nullable(non_null_date_list, false, ts_ntz, false));
     }
 
     #[test]

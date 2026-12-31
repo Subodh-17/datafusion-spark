@@ -100,7 +100,7 @@ impl ScalarUDFImpl for SparkArrayRemove {
             self.name(),
             array,
             element,
-            tightest_common_type,
+            |lhs, rhs| tightest_common_type(lhs, rhs, false),
             false,
             ArrayNullMode::AllowNull,
         )

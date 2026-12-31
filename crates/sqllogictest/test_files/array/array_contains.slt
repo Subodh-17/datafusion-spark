@@ -418,6 +418,18 @@ SELECT array_contains(array(array(map(1, 2))), array(map(1, 2)));
 statement ok
 set datafusion.execution.enable_ansi_mode = true;
 
+# INT vs FLOAT still uses non-ANSI findWiderTypeWithoutStringPromotionForTwo (compares as FLOAT)
+query BB
+SELECT array_contains(array(CAST(16777217 AS INT)), CAST(16777216 AS FLOAT)),
+       array_contains(array(CAST(16777216 AS FLOAT)), CAST(16777217 AS INT));
+----
+true true
+
+query B
+SELECT array_contains(array(named_struct('a', CAST(1 AS INT))), named_struct('a', CAST(1 AS BIGINT)));
+----
+true
+
 query B
 SELECT array_contains(array(named_struct('a', CAST(1 AS INT))), named_struct('a', 1L));
 ----

@@ -98,7 +98,7 @@ impl ScalarUDFImpl for SparkArrayPosition {
             self.name(),
             array,
             element,
-            tightest_common_type,
+            |lhs, rhs| tightest_common_type(lhs, rhs, false),
             false,
             ArrayNullMode::RejectNullArray,
         )

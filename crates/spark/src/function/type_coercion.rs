@@ -390,7 +390,7 @@ fn nullable_after_cast(left: &Field, right: &Field, widened: &DataType) -> bool 
 /// Spark's `Cast.forceNullable`, for the casts that these rules produce. Of those, Spark
 /// marks only DATE to TIMESTAMP_NTZ, and a string to anything but a string or binary, which
 /// is how ANSI promotes a string, as ones that can return NULL.
-fn force_nullable(from: &DataType, to: &DataType) -> bool {
+pub(crate) fn force_nullable(from: &DataType, to: &DataType) -> bool {
     match from {
         DataType::Dictionary(_, value) => force_nullable(value, to),
         _ if from.is_string() => !to.is_string() && !is_binary(to),
@@ -610,13 +610,14 @@ pub(crate) fn array_diff_types_err(
 }
 
 /// Casts an array's elements and a second argument to a common type computed by
-/// `common_type`, enforcing ordering and Spark's non-ANSI struct field match rules.
+/// `common_type`, enforcing ordering and (unless `allow_struct_widening` is `true`)
+/// Spark's non-ANSI struct field match rules.
 pub(crate) fn coerce_array_and_element(
     name: &str,
     array: &DataType,
     element: &DataType,
-    common_type: fn(&DataType, &DataType, bool) -> Option<DataType>,
-    ansi_mode: bool,
+    common_type: fn(&DataType, &DataType) -> Option<DataType>,
+    allow_struct_widening: bool,
     null_mode: ArrayNullMode,
 ) -> Result<Vec<DataType>> {
     let null_type_err = || {
@@ -646,8 +647,9 @@ pub(crate) fn coerce_array_and_element(
             );
         }
     };
-    let common = common_type(item.data_type(), element, ansi_mode)
-        .filter(|_| ansi_mode || struct_field_types_match(item.data_type(), element));
+    let common = common_type(item.data_type(), element).filter(|_| {
+        allow_struct_widening || struct_field_types_match(item.data_type(), element)
+    });
     let Some(common) = common else {
         return Err(array_diff_types_err(name, array, element));
     };
